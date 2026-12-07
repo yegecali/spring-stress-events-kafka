@@ -88,6 +88,18 @@ public class TestPlanScheduler {
             return;
         }
 
+        Integer maxInstances = plan.getMaxInstances();
+        if (maxInstances != null && !store.tryClaimSlot(id, maxInstances)) {
+            // Another instance (or several) already took every one of this
+            // plan's maxInstances slots; this one must not run it. The id
+            // stays in the pending set for now, but whichever instance DID
+            // get a slot calls store.claim(...) below and removes it, so it
+            // will not be reconsidered on a later tick either.
+            log.info("Test plan {} is already running on its maxInstances={} limit; not starting it here", id,
+                    maxInstances);
+            return;
+        }
+
         store.claim(id, hostname());
 
         TestPlanMetrics metrics = new TestPlanMetrics();

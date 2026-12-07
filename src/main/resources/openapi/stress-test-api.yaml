@@ -65,6 +65,20 @@ components:
           minItems: 1
           items:
             $ref: '#/components/schemas/ThreadGroup'
+        maxInstances:
+          type: integer
+          format: int32
+          minimum: 1
+          nullable: true
+          description: >
+            Cuantas instancias de la aplicacion (pods) pueden tomar y
+            ejecutar este plan como maximo. Cada instancia que lo toma
+            corre el plan completo (no se reparte la carga entre ellas,
+            se replica) - este campo solo limita cuantas lo replican, al
+            estilo "primeras N en verlo, lo toman". Si se omite, no hay
+            limite: cualquier cantidad de instancias que lo vean lo
+            ejecutan.
+          example: 2
 
     ThreadGroup:
       type: object

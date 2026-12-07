@@ -27,6 +27,9 @@ import java.util.UUID;
  *       {@code hostname}, {@code startedAt} and {@code finishedAt} fields.</li>
  *   <li>{@code testplan:{id}:metrics} — {@code {byEvent: {...}, summary: {...}}},
  *       as JSON, using the internal {@link EventMetricsSnapshot} shape.</li>
+ *   <li>{@code testplan:{id}:claimCount} — an integer counter, incremented
+ *       atomically by {@link #tryClaimSlot} each time an instance wants to
+ *       run a plan that has a {@code maxInstances} cap.</li>
  * </ul>
  * plus a single Redis set, {@code testplan:pending}, tracking the ids of
  * plans that have been created but not yet claimed by a worker.
@@ -98,6 +101,20 @@ public class TestPlanStore {
         redisTemplate.opsForHash().putAll(statusKey(id), updates);
 
         redisTemplate.opsForSet().remove(PENDING_SET_KEY, id);
+    }
+
+    /**
+     * Atomically claims one of {@code id}'s up-to-{@code maxInstances} slots:
+     * increments a per-plan counter via Redis {@code INCR} (atomic even
+     * across concurrent callers on different processes) and returns whether
+     * the resulting count is still within the cap. The first
+     * {@code maxInstances} callers get {@code true}; every caller after that
+     * gets {@code false} and must not execute the plan. Each plan id has its
+     * own independent counter.
+     */
+    public boolean tryClaimSlot(String id, int maxInstances) {
+        Long count = redisTemplate.opsForValue().increment(claimCountKey(id));
+        return count != null && count <= maxInstances;
     }
 
     /**
@@ -213,6 +230,10 @@ public class TestPlanStore {
 
     private static String metricsKey(String id) {
         return "testplan:" + id + ":metrics";
+    }
+
+    private static String claimCountKey(String id) {
+        return "testplan:" + id + ":claimCount";
     }
 
     /**

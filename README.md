@@ -38,6 +38,20 @@ y suma sus hilos a los de las demás filas que estén activas al mismo tiempo.
 El contrato no calcula nada por vos — si querés picos repetidos o una
 escalera, vos encadenás las filas a mano usando `initialDelaySeconds`.
 
+### `maxInstances`: cuántos pods pueden tomar el plan
+
+Si corrés varias instancias de la aplicación contra el mismo Redis, por
+default **todas** las que vean un plan pendiente lo ejecutan por completo
+(se replica la carga, no se reparte). `maxInstances` (opcional) pone un
+techo: solo las primeras `maxInstances` instancias en tomarlo lo ejecutan,
+el resto lo ignora. No reparte los `startThreads` entre ellas — cada
+instancia que entra dentro del cupo corre el plan completo igual que
+siempre, solo que como máximo `maxInstances` instancias lo hacen a la vez.
+
+Se implementa con un contador atómico en Redis (`INCR`), así que el cupo
+se respeta aunque varias instancias lo vean pendiente exactamente al mismo
+tiempo — no depende de quién "gane la carrera" para quitarlo de la cola.
+
 ---
 
 ## Ejemplo 1 — Carga constante

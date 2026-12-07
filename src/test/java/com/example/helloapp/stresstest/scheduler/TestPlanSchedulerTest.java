@@ -120,6 +120,46 @@ class TestPlanSchedulerTest {
         assertThat(store.find(healthyId).get().getSummary().getSent()).isGreaterThan(0);
     }
 
+    @Test
+    void planUnderItsMaxInstancesCapIsClaimedAndExecutedNormally() throws Exception {
+        TestPlanStore store = buildStore();
+        TestPlanScheduler scheduler = new TestPlanScheduler(store, new TestPlanExecutor(buildSender()));
+
+        ThreadGroup group = new ThreadGroup("g", List.of(new KafkaEvent("e", "t", "{}")),
+                List.of(new RampStage(1, 0, 0, 1, 0)));
+        String id = store.create(new TestPlanRequest().name("t").threadGroups(List.of(group)).maxInstances(2));
+
+        scheduler.tick(); // only the 1st of up to 2 allowed slots is taken here
+
+        assertThat(store.find(id).get().getStatus()).isEqualTo("IN_PROGRESS");
+
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            scheduler.tick();
+            assertThat(store.find(id).get().getStatus()).isEqualTo("COMPLETED");
+        });
+        assertThat(store.find(id).get().getSummary().getSent()).isGreaterThan(0);
+    }
+
+    @Test
+    void planWithExhaustedMaxInstancesCapIsNotClaimedOrExecuted() {
+        TestPlanStore store = buildStore();
+        TestPlanScheduler scheduler = new TestPlanScheduler(store, new TestPlanExecutor(buildSender()));
+
+        ThreadGroup group = new ThreadGroup("g", List.of(new KafkaEvent("e", "t", "{}")),
+                List.of(new RampStage(1, 0, 0, 1, 0)));
+        String id = store.create(new TestPlanRequest().name("t").threadGroups(List.of(group)).maxInstances(1));
+        // Simulate another instance already having taken the plan's one slot.
+        assertThat(store.tryClaimSlot(id, 1)).isTrue();
+
+        scheduler.tick();
+
+        // This scheduler's own attempt (the 2nd caller) must not run it: the
+        // plan is untouched - still PENDING, no hostname, nothing executing.
+        TestPlanRecord record = store.find(id).get();
+        assertThat(record.getStatus()).isEqualTo("PENDING");
+        assertThat(record.getHostname()).isNull();
+    }
+
     private static TestPlanStore buildStore() {
         return new TestPlanStore(buildRedisTemplate());
     }

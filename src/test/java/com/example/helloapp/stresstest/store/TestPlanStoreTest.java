@@ -13,6 +13,12 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 
 import java.util.List;
+import java.util.concurrent.Callable;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.stream.IntStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -60,5 +66,57 @@ class TestPlanStoreTest {
     void findUnknownIdReturnsEmpty() {
         TestPlanStore store = buildStore();
         assertThat(store.find("does-not-exist")).isEmpty();
+    }
+
+    @Test
+    void tryClaimSlotAllowsOnlyTheFirstMaxInstancesCallers() {
+        TestPlanStore store = buildStore();
+        String id = store.create(new TestPlanRequest().threadGroups(List.of(minimalThreadGroup())));
+
+        assertThat(store.tryClaimSlot(id, 2)).isTrue();  // 1st caller
+        assertThat(store.tryClaimSlot(id, 2)).isTrue();  // 2nd caller
+        assertThat(store.tryClaimSlot(id, 2)).isFalse(); // 3rd caller: over the cap
+        assertThat(store.tryClaimSlot(id, 2)).isFalse(); // 4th caller: still over
+    }
+
+    @Test
+    void tryClaimSlotCountsAreIndependentPerPlan() {
+        TestPlanStore store = buildStore();
+        String idA = store.create(new TestPlanRequest().threadGroups(List.of(minimalThreadGroup())));
+        String idB = store.create(new TestPlanRequest().threadGroups(List.of(minimalThreadGroup())));
+
+        assertThat(store.tryClaimSlot(idA, 1)).isTrue();
+        assertThat(store.tryClaimSlot(idA, 1)).isFalse();
+        // idB's own counter starts fresh, unaffected by idA's.
+        assertThat(store.tryClaimSlot(idB, 1)).isTrue();
+    }
+
+    @Test
+    void tryClaimSlotIsSafeUnderRealConcurrentCallers() throws Exception {
+        TestPlanStore store = buildStore();
+        String id = store.create(new TestPlanRequest().threadGroups(List.of(minimalThreadGroup())));
+        int maxInstances = 3;
+        int callers = 10;
+
+        ExecutorService pool = Executors.newFixedThreadPool(callers);
+        try {
+            List<Callable<Boolean>> tasks = IntStream.range(0, callers)
+                    .<Callable<Boolean>>mapToObj(i -> () -> store.tryClaimSlot(id, maxInstances))
+                    .collect(java.util.stream.Collectors.toList());
+            List<Future<Boolean>> futures = pool.invokeAll(tasks);
+
+            AtomicInteger grantedCount = new AtomicInteger();
+            for (Future<Boolean> future : futures) {
+                if (future.get()) {
+                    grantedCount.incrementAndGet();
+                }
+            }
+            // Exactly maxInstances callers get a slot, no matter how their
+            // calls interleave - the cap is enforced by Redis's atomic INCR,
+            // not by any ordering this test controls.
+            assertThat(grantedCount.get()).isEqualTo(maxInstances);
+        } finally {
+            pool.shutdownNow();
+        }
     }
 }
