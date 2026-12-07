@@ -90,4 +90,16 @@ class TestPlanControllerTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("IN_PROGRESS"));
     }
+
+    @Test
+    void getWithUnrecognizedStoredStatusStillReturnsTheRestOfTheRecord() throws Exception {
+        TestPlanRecord record = new TestPlanRecord(
+                "abc-123", "BOGUS", "host-1", null, null, null, Collections.emptyMap(), null);
+        when(store.find("abc-123")).thenReturn(Optional.of(record));
+
+        mvc.perform(get("/test-plans/abc-123"))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.id").value("abc-123"))
+                .andExpect(jsonPath("$.hostname").value("host-1"));
+    }
 }

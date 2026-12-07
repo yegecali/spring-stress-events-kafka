@@ -6,6 +6,8 @@ import com.example.helloapp.generated.model.stresstest.TestPlanRequest;
 import com.example.helloapp.generated.model.stresstest.ThreadGroup;
 import com.example.helloapp.stresstest.exec.TestPlanExecutor;
 import com.example.helloapp.stresstest.kafka.KafkaEventSender;
+import com.example.helloapp.stresstest.metrics.EventMetricsSnapshot;
+import com.example.helloapp.stresstest.store.TestPlanRecord;
 import com.example.helloapp.stresstest.store.TestPlanStore;
 import org.apache.kafka.clients.producer.ProducerConfig;
 import org.apache.kafka.common.serialization.StringSerializer;
@@ -22,6 +24,7 @@ import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
 import java.time.Duration;
+import java.time.Instant;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -60,14 +63,75 @@ class TestPlanSchedulerTest {
         assertThat(store.find(id).get().getSummary().getSent()).isGreaterThan(0);
     }
 
+    @Test
+    void finishedAtAndRateReflectWhenExecutionEndedNotWhenTheTickNoticedIt() throws Exception {
+        TestPlanStore store = buildStore();
+        TestPlanScheduler scheduler = new TestPlanScheduler(store, new TestPlanExecutor(buildSender()));
+
+        ThreadGroup group = new ThreadGroup("g", List.of(new KafkaEvent("e", "t", "{}")),
+                List.of(new RampStage(1, 0, 0, 1, 0))); // ~1s of traffic
+        String id = store.create(new TestPlanRequest().threadGroups(List.of(group)));
+
+        scheduler.tick(); // claims + starts
+        Thread.sleep(4_000); // execution ends long before the next tick
+        Instant noticedAt = Instant.now();
+        scheduler.tick(); // notices completion
+
+        TestPlanRecord record = store.find(id).get();
+        assertThat(record.getStatus()).isEqualTo("COMPLETED");
+        assertThat(Duration.between(record.getStartedAt(), record.getFinishedAt()))
+                .isLessThan(Duration.ofSeconds(3));
+        assertThat(record.getFinishedAt()).isBefore(noticedAt.minusSeconds(1));
+        // Rate is computed over the ~1-2s the plan actually ran, not the ~4s
+        // until the tick noticed it.
+        EventMetricsSnapshot summary = record.getSummary();
+        assertThat(summary.getSent()).isGreaterThan(0);
+        assertThat(summary.getEventsPerSecond()).isGreaterThanOrEqualTo(summary.getSent() / 2.0);
+    }
+
+    @Test
+    void unrunnablePlansAreCompletedWithoutBlockingOtherPlansInTheSameTick() throws Exception {
+        StringRedisTemplate redisTemplate = buildRedisTemplate();
+        TestPlanStore store = new TestPlanStore(redisTemplate);
+        TestPlanScheduler scheduler = new TestPlanScheduler(store, new TestPlanExecutor(buildSender()));
+
+        ThreadGroup group = new ThreadGroup("g", List.of(new KafkaEvent("e", "t", "{}")),
+                List.of(new RampStage(1, 0, 0, 1, 0)));
+        String healthyId = store.create(new TestPlanRequest().threadGroups(List.of(group)));
+        // Config that no longer deserializes: store.find() throws.
+        String corruptId = store.create(new TestPlanRequest().threadGroups(List.of(group)));
+        redisTemplate.opsForValue().set("testplan:" + corruptId + ":config", "{not json");
+        // Config that is gone: store.find() returns a record with a null plan.
+        String missingConfigId = store.create(new TestPlanRequest().threadGroups(List.of(group)));
+        redisTemplate.delete("testplan:" + missingConfigId + ":config");
+
+        scheduler.tick(); // must not throw, whatever order the pending ids come in
+
+        assertThat(store.findPendingIds()).doesNotContain(healthyId, corruptId, missingConfigId);
+        assertThat(store.find(missingConfigId).get().getStatus()).isEqualTo("COMPLETED");
+        assertThat(redisTemplate.opsForHash().get("testplan:" + corruptId + ":status", "status"))
+                .isEqualTo("COMPLETED");
+        assertThat(store.find(healthyId).get().getStatus()).isEqualTo("IN_PROGRESS");
+
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            scheduler.tick();
+            assertThat(store.find(healthyId).get().getStatus()).isEqualTo("COMPLETED");
+        });
+        assertThat(store.find(healthyId).get().getSummary().getSent()).isGreaterThan(0);
+    }
+
     private static TestPlanStore buildStore() {
+        return new TestPlanStore(buildRedisTemplate());
+    }
+
+    private static StringRedisTemplate buildRedisTemplate() {
         RedisStandaloneConfiguration config = new RedisStandaloneConfiguration(
                 redis.getHost(), redis.getMappedPort(6379));
         LettuceConnectionFactory connectionFactory = new LettuceConnectionFactory(config);
         connectionFactory.afterPropertiesSet();
         StringRedisTemplate redisTemplate = new StringRedisTemplate(connectionFactory);
         redisTemplate.afterPropertiesSet();
-        return new TestPlanStore(redisTemplate);
+        return redisTemplate;
     }
 
     private static KafkaEventSender buildSender() {

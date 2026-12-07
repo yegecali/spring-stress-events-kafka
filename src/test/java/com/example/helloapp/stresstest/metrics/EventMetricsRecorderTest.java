@@ -22,4 +22,16 @@ class EventMetricsRecorderTest {
         assertThat(snap.getMaxMillis()).isEqualTo(200);
         assertThat(snap.getEventsPerSecond()).isEqualTo(1.5);
     }
+
+    @Test
+    void latenciesAboveSixtySecondsAreRecordedRatherThanThrowing() {
+        EventMetricsRecorder recorder = new EventMetricsRecorder();
+        recorder.recordSuccess(100);
+        recorder.recordSuccess(125_000);
+
+        EventMetricsSnapshot snap = recorder.snapshot(1);
+
+        assertThat(snap.getSuccessful()).isEqualTo(2);
+        assertThat(snap.getMaxMillis()).isBetween(124_900L, 125_100L); // 3 significant digits
+    }
 }

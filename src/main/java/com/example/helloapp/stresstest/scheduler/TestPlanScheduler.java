@@ -5,6 +5,8 @@ import com.example.helloapp.stresstest.exec.TestPlanExecutor;
 import com.example.helloapp.stresstest.metrics.TestPlanMetrics;
 import com.example.helloapp.stresstest.store.TestPlanRecord;
 import com.example.helloapp.stresstest.store.TestPlanStore;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
 import org.springframework.stereotype.Component;
 
@@ -27,9 +29,15 @@ import java.util.concurrent.ConcurrentHashMap;
  * method so tests can invoke it directly rather than waiting for the
  * {@code @Scheduled} trigger. {@link #run()} is the real entry point the
  * scheduler infrastructure calls once a minute.
+ *
+ * <p>Each plan is processed in isolation: a failure while starting or
+ * snapshotting one plan is logged and never prevents the other plans from
+ * being processed in the same tick.
  */
 @Component
 public class TestPlanScheduler {
+
+    private static final Logger log = LoggerFactory.getLogger(TestPlanScheduler.class);
 
     private final TestPlanStore store;
     private final TestPlanExecutor executor;
@@ -58,33 +66,76 @@ public class TestPlanScheduler {
     private void claimAndStartPendingPlans() {
         Set<String> pendingIds = store.findPendingIds();
         for (String id : pendingIds) {
-            store.claim(id, hostname());
-
-            Optional<TestPlanRecord> record = store.find(id);
-            if (record.isEmpty()) {
-                continue;
+            try {
+                claimAndStart(id);
+            } catch (RuntimeException e) {
+                log.error("Test plan {} could not be started; marking it COMPLETED without running it", id, e);
+                abandon(id);
             }
-            TestPlanRequest plan = record.get().getPlan();
+        }
+    }
 
-            TestPlanMetrics metrics = new TestPlanMetrics();
-            CompletableFuture<Void> future = executor.execute(plan, metrics);
-            runningPlans.put(id, new RunningPlan(metrics, future, Instant.now()));
+    private void claimAndStart(String id) {
+        // Load and validate before claiming, so nothing is claimed that
+        // cannot actually be run.
+        Optional<TestPlanRecord> record = store.find(id);
+        TestPlanRequest plan = record.map(TestPlanRecord::getPlan).orElse(null);
+        if (plan == null || plan.getThreadGroups() == null) {
+            log.error("Test plan {} has no usable config ({}); marking it COMPLETED without running it", id,
+                    record.isEmpty() ? "no status record" : "config missing or incomplete");
+            abandon(id);
+            return;
+        }
+
+        store.claim(id, hostname());
+
+        TestPlanMetrics metrics = new TestPlanMetrics();
+        Instant startedAt = Instant.now();
+        CompletableFuture<Void> future = executor.execute(plan, metrics);
+        runningPlans.put(id, new RunningPlan(id, metrics, future, startedAt));
+    }
+
+    /**
+     * Takes {@code id} out of the pending set and marks it {@code COMPLETED},
+     * so a plan that cannot be executed is never retried every tick nor left
+     * stuck {@code IN_PROGRESS}. There is no dedicated failure status in the
+     * API's status model; the error log is the record of why it did not run.
+     */
+    private void abandon(String id) {
+        try {
+            store.claim(id, hostname());
+            store.complete(id);
+        } catch (RuntimeException e) {
+            log.error("Failed to mark unrunnable test plan {} as COMPLETED", id, e);
         }
     }
 
     private void snapshotAndCompleteRunningPlans() {
         for (Map.Entry<String, RunningPlan> entry : runningPlans.entrySet()) {
             String id = entry.getKey();
-            RunningPlan runningPlan = entry.getValue();
-
-            long elapsedSeconds = Duration.between(runningPlan.startedAt, Instant.now()).getSeconds();
-            store.updateMetrics(id, runningPlan.metrics.snapshotByEvent(elapsedSeconds),
-                    runningPlan.metrics.summary(elapsedSeconds));
-
-            if (runningPlan.future.isDone()) {
-                store.complete(id);
-                runningPlans.remove(id);
+            try {
+                snapshotAndCompleteIfFinished(id, entry.getValue());
+            } catch (RuntimeException e) {
+                log.error("Failed to persist metrics for running test plan {}; will retry next tick", id, e);
             }
+        }
+    }
+
+    private void snapshotAndCompleteIfFinished(String id, RunningPlan runningPlan) {
+        // Check completion BEFORE snapshotting: once the execution future is
+        // done, every send's outcome has been recorded (the executor drains
+        // in-flight sends before completing), so a snapshot taken after this
+        // check is final.
+        boolean finished = runningPlan.finishedAt.isDone();
+        Instant asOf = finished ? runningPlan.finishedAt.join() : Instant.now();
+
+        double elapsedSeconds = Duration.between(runningPlan.startedAt, asOf).toMillis() / 1000.0;
+        store.updateMetrics(id, runningPlan.metrics.snapshotByEvent(elapsedSeconds),
+                runningPlan.metrics.summary(elapsedSeconds));
+
+        if (finished) {
+            store.complete(id, asOf);
+            runningPlans.remove(id);
         }
     }
 
@@ -98,18 +149,32 @@ public class TestPlanScheduler {
 
     /**
      * Holder for a single plan's in-flight execution state: its metrics
-     * collector, the future that completes when its execution finishes, and
-     * when it started (for computing elapsed seconds on each tick).
+     * collector, when it started (for computing elapsed seconds on each
+     * tick), and a future holding the instant its execution actually
+     * finished.
      */
     private static class RunningPlan {
         private final TestPlanMetrics metrics;
-        private final CompletableFuture<Void> future;
         private final Instant startedAt;
 
-        RunningPlan(TestPlanMetrics metrics, CompletableFuture<Void> future, Instant startedAt) {
+        /**
+         * Completes with the instant the execution future completed,
+         * captured at that moment rather than on the (up to a minute later)
+         * tick that notices it. Only reads the clock - no I/O - since it may
+         * run on a Kafka client callback thread.
+         */
+        private final CompletableFuture<Instant> finishedAt;
+
+        RunningPlan(String id, TestPlanMetrics metrics, CompletableFuture<Void> execution, Instant startedAt) {
             this.metrics = metrics;
-            this.future = future;
             this.startedAt = startedAt;
+            this.finishedAt = execution.handle((ignored, error) -> {
+                Instant now = Instant.now();
+                if (error != null) {
+                    log.error("Execution of test plan {} ended with an error", id, error);
+                }
+                return now;
+            });
         }
     }
 }

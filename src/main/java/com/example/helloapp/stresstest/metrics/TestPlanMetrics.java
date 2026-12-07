@@ -16,16 +16,13 @@ import java.util.concurrent.ConcurrentHashMap;
  */
 public class TestPlanMetrics {
 
-    private static final long HIGHEST_TRACKABLE_VALUE_MILLIS = 60_000L;
-    private static final int NUMBER_OF_SIGNIFICANT_VALUE_DIGITS = 3;
-
     private final ConcurrentHashMap<String, EventMetricsRecorder> recordersByEvent = new ConcurrentHashMap<>();
 
     public EventMetricsRecorder forEvent(String eventName) {
         return recordersByEvent.computeIfAbsent(eventName, name -> new EventMetricsRecorder());
     }
 
-    public Map<String, EventMetricsSnapshot> snapshotByEvent(long elapsedSeconds) {
+    public Map<String, EventMetricsSnapshot> snapshotByEvent(double elapsedSeconds) {
         Map<String, EventMetricsSnapshot> result = new LinkedHashMap<>();
         for (Map.Entry<String, EventMetricsRecorder> entry : recordersByEvent.entrySet()) {
             result.put(entry.getKey(), entry.getValue().snapshot(elapsedSeconds));
@@ -33,8 +30,8 @@ public class TestPlanMetrics {
         return result;
     }
 
-    public EventMetricsSnapshot summary(long elapsedSeconds) {
-        Histogram merged = new Histogram(HIGHEST_TRACKABLE_VALUE_MILLIS, NUMBER_OF_SIGNIFICANT_VALUE_DIGITS);
+    public EventMetricsSnapshot summary(double elapsedSeconds) {
+        Histogram merged = EventMetricsRecorder.newLatencyHistogram();
         long successful = 0;
         long failed = 0;
 
@@ -45,7 +42,7 @@ public class TestPlanMetrics {
         }
 
         long sent = successful + failed;
-        double eventsPerSecond = elapsedSeconds > 0 ? sent / (double) elapsedSeconds : 0;
+        double eventsPerSecond = elapsedSeconds > 0 ? sent / elapsedSeconds : 0;
 
         return new EventMetricsSnapshot(sent, successful, failed,
                 merged.getValueAtPercentile(50), merged.getValueAtPercentile(90),

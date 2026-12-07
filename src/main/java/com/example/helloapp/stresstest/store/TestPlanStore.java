@@ -116,12 +116,21 @@ public class TestPlanStore {
     }
 
     /**
-     * Marks {@code id} as {@code COMPLETED} and records the finish time.
+     * Marks {@code id} as {@code COMPLETED}, finishing now.
      */
     public void complete(String id) {
+        complete(id, Instant.now());
+    }
+
+    /**
+     * Marks {@code id} as {@code COMPLETED} and records {@code finishedAt} as
+     * its finish time (which may be earlier than the moment this is called,
+     * e.g. when completion is only noticed on a later scheduler tick).
+     */
+    public void complete(String id, Instant finishedAt) {
         Map<String, String> updates = new HashMap<>();
         updates.put(STATUS_FIELD, STATUS_COMPLETED);
-        updates.put(FINISHED_AT_FIELD, Instant.now().toString());
+        updates.put(FINISHED_AT_FIELD, finishedAt.toString());
         redisTemplate.opsForHash().putAll(statusKey(id), updates);
     }
 

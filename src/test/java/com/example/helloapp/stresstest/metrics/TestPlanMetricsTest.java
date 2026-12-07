@@ -33,4 +33,16 @@ class TestPlanMetricsTest {
         assertThat(summary.getSuccessful()).isEqualTo(2);
         assertThat(summary.getFailed()).isEqualTo(1);
     }
+
+    @Test
+    void summaryMergesLatenciesAboveSixtySeconds() {
+        TestPlanMetrics metrics = new TestPlanMetrics();
+        metrics.forEvent("a").recordSuccess(10);
+        metrics.forEvent("b").recordSuccess(90_000);
+
+        EventMetricsSnapshot summary = metrics.summary(1);
+
+        assertThat(summary.getSuccessful()).isEqualTo(2);
+        assertThat(summary.getMaxMillis()).isBetween(89_900L, 90_100L);
+    }
 }

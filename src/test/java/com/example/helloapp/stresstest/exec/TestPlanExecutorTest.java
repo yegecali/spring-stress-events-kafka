@@ -17,14 +17,12 @@ import org.testcontainers.junit.jupiter.Container;
 import org.testcontainers.junit.jupiter.Testcontainers;
 import org.testcontainers.utility.DockerImageName;
 
-import java.time.Duration;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.concurrent.TimeUnit;
 
 import static org.assertj.core.api.Assertions.assertThat;
-import static org.awaitility.Awaitility.await;
 
 @Testcontainers
 class TestPlanExecutorTest {
@@ -45,13 +43,12 @@ class TestPlanExecutorTest {
 
         executor.execute(plan, metrics).get(10, TimeUnit.SECONDS);
 
-        // Sends are async: the executor completes once workers stop issuing sends,
-        // but acks can still be in flight, so wait for at least one to land.
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
-            EventMetricsSnapshot snap = metrics.forEvent("smoke").snapshot(1);
-            assertThat(snap.getSent()).isGreaterThan(0);
-            assertThat(snap.getSuccessful()).isGreaterThan(0);
-        });
+        // The executor's future only completes once every in-flight send has
+        // been drained, so metrics are final the moment it completes - no
+        // waiting for late acks.
+        EventMetricsSnapshot snap = metrics.forEvent("smoke").snapshot(1);
+        assertThat(snap.getSent()).isGreaterThan(0);
+        assertThat(snap.getSuccessful()).isEqualTo(snap.getSent());
     }
 
     @Test
@@ -71,11 +68,9 @@ class TestPlanExecutorTest {
 
         executor.execute(plan, metrics).get(10, TimeUnit.SECONDS);
 
-        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
-            EventMetricsSnapshot snap = metrics.forEvent("shared").snapshot(1);
-            assertThat(snap.getSent()).isGreaterThanOrEqualTo(2);
-            assertThat(snap.getSuccessful()).isGreaterThan(0);
-        });
+        EventMetricsSnapshot snap = metrics.forEvent("shared").snapshot(1);
+        assertThat(snap.getSent()).isGreaterThanOrEqualTo(2);
+        assertThat(snap.getSuccessful()).isGreaterThan(0);
         // Both groups' traffic lands in the single "shared" entry; no other entries exist.
         assertThat(metrics.snapshotByEvent(1)).containsOnlyKeys("shared");
     }
