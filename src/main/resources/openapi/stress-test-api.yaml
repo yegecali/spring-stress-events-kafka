@@ -1,0 +1,179 @@
+openapi: 3.0.3
+info:
+  title: Stress Test API
+  description: >
+    Contrato para configurar un plan de prueba de carga de eventos sobre Kafka,
+    equivalente al Ultimate Thread Group de JMeter: uno o varios grupos de
+    hilos ("thread groups"), cada uno con sus propias etapas de rampa y su
+    propia secuencia de eventos (payloads JSON) a enviar, en orden, a uno o
+    varios topicos de Kafka.
+  version: 1.0.0
+paths:
+  /test-plans:
+    post:
+      operationId: createTestPlan
+      tags:
+        - TestPlans
+      summary: Registra un plan de prueba de carga sobre Kafka
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TestPlanRequest'
+      responses:
+        '202':
+          description: Plan de prueba aceptado
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TestPlanAccepted'
+components:
+  schemas:
+
+    TestPlanRequest:
+      type: object
+      description: Plan de prueba completo, compuesto por uno o varios thread groups.
+      required:
+        - threadGroups
+      properties:
+        name:
+          type: string
+          description: Nombre descriptivo del plan de prueba.
+          example: Prueba de carga - alta de pedidos
+        threadGroups:
+          type: array
+          description: Grupos de hilos que se ejecutan en paralelo durante la prueba.
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/ThreadGroup'
+
+    ThreadGroup:
+      type: object
+      description: >
+        Un grupo de hilos/usuarios virtuales. Cada hilo repite, en orden, la
+        misma secuencia de eventos hacia Kafka (events) mientras dura la
+        prueba, siguiendo las etapas de rampa del grupo.
+      required:
+        - name
+        - events
+        - stages
+      properties:
+        name:
+          type: string
+          description: Nombre del thread group, usado para identificar sus metricas.
+          example: Alta de pedidos
+        events:
+          type: array
+          description: >
+            Secuencia de eventos que cada hilo envia, en este orden, en cada
+            iteracion (por ejemplo: "orden-creada" y luego "pago-confirmado").
+            Al terminar el ultimo evento de la lista, el hilo vuelve a repetir
+            la secuencia desde el principio mientras la etapa siga activa.
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/KafkaEvent'
+        stages:
+          type: array
+          description: >
+            Etapas de rampa del thread group, al estilo Ultimate Thread Group:
+            cada fila define cuantos hilos arrancar, con que demora, a que
+            velocidad de subida, cuanto tiempo se sostienen, y con que rampa
+            de bajada.
+          minItems: 1
+          items:
+            $ref: '#/components/schemas/RampStage'
+
+    RampStage:
+      type: object
+      description: >
+        Una etapa de rampa (una fila del Ultimate Thread Group). Varias etapas
+        encadenadas permiten, por ejemplo, subir de a oleadas o sostener
+        distintos niveles de carga en momentos distintos de la misma prueba.
+      required:
+        - startThreads
+        - initialDelaySeconds
+        - startupTimeSeconds
+        - holdTimeSeconds
+        - shutdownTimeSeconds
+      properties:
+        startThreads:
+          type: integer
+          format: int32
+          minimum: 1
+          description: Cantidad de usuarios/hilos a iniciar en esta etapa.
+          example: 50
+        initialDelaySeconds:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Demora, en segundos, antes de empezar a lanzar los hilos de esta etapa.
+          example: 0
+        startupTimeSeconds:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Tiempo de rampa de subida, en segundos, hasta alcanzar startThreads.
+          example: 30
+        holdTimeSeconds:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Tiempo, en segundos, que se sostiene la carga una vez alcanzada.
+          example: 120
+        shutdownTimeSeconds:
+          type: integer
+          format: int32
+          minimum: 0
+          description: Tiempo de rampa de bajada, en segundos, para detener los hilos de esta etapa.
+          example: 10
+
+    KafkaEvent:
+      type: object
+      description: >
+        Un paso de la secuencia de eventos del thread group: un evento
+        puntual que se manda a Kafka en el orden en que aparece dentro de
+        "events".
+      required:
+        - eventName
+        - topic
+        - payload
+      properties:
+        eventName:
+          type: string
+          description: Nombre/label del evento, usado para agrupar las metricas reportadas.
+          example: orden-creada
+        topic:
+          type: string
+          description: Topico de Kafka (o endpoint compatible, como Event Hub) al que se envia el evento.
+          example: orders.created
+        key:
+          type: string
+          nullable: true
+          description: Key opcional del mensaje de Kafka.
+          example: order-123
+        payload:
+          type: string
+          description: >
+            Payload estatico que se envia tal cual, sin templating, en cada
+            repeticion, como el cuerpo (bytes/texto) del mensaje de Kafka. Se
+            manda como string y no como objeto porque la forma del body
+            cambia mucho segun el tipo de evento; si el evento es JSON, va
+            serializado dentro de este string.
+          example: '{"orderId":"123","amount":99.9,"currency":"PEN"}'
+
+    TestPlanAccepted:
+      type: object
+      description: Confirmacion de que el plan de prueba fue recibido.
+      required:
+        - id
+        - status
+      properties:
+        id:
+          type: string
+          description: Identificador asignado al plan de prueba.
+          example: 8f14e45f-ceea-4b0c-9f1a-0b1a4f9c3a1e
+        status:
+          type: string
+          description: Estado inicial del plan de prueba.
+          example: PENDING
