@@ -30,7 +30,8 @@ import java.util.concurrent.atomic.AtomicInteger;
  * its own thread pool. Every worker of a stage sleeps until its own start
  * offset, then sends the group's events in order, repeating the sequence until
  * its own stop offset is reached. All offsets are relative to a single instant
- * captured when {@link #run} is called.
+ * captured when the Completable returned by {@link #run} is subscribed to
+ * (every caller in this codebase does so immediately).
  *
  * <p>Each worker has at most one outstanding (unacknowledged) send at a time:
  * after every send it waits for that send's outcome to be recorded before
@@ -83,26 +84,41 @@ public class ThreadGroupRunner {
      * group has stopped <em>and</em> every send they issued has had its
      * outcome recorded (or the drain timeout has elapsed, in which case a
      * warning is logged), so metrics read after it completes are final.
+     *
+     * <p>The whole setup (capturing the group's start instant, creating each
+     * stage's thread pool, computing worker windows) is wrapped in
+     * {@link Completable#defer}, so it only happens - fresh, every time -
+     * once something actually subscribes, rather than when this method is
+     * called. Every caller in this codebase subscribes immediately (there is
+     * no gap where "should be running" and "is running" diverge), and this
+     * also makes the returned Completable safe to subscribe to more than
+     * once: each subscription gets its own start instant, pools and worker
+     * windows, instead of a second subscriber racing or hanging against
+     * state a first subscription already consumed (e.g. already-shut-down
+     * stage pools).
      */
     public Completable run(ThreadGroup group, TestPlanMetrics metrics) {
-        final long groupStartMillis = System.currentTimeMillis();
-        final List<KafkaEvent> events = List.copyOf(group.getEvents());
-        final Queue<Completable> inFlightAtStop = new ConcurrentLinkedQueue<>();
+        return Completable.defer(() -> {
+            final long groupStartMillis = System.currentTimeMillis();
+            final List<KafkaEvent> events = List.copyOf(group.getEvents());
+            final Queue<Completable> inFlightAtStop = new ConcurrentLinkedQueue<>();
 
-        List<Completable> stageCompletables = new ArrayList<>();
-        int stageIndex = 0;
-        for (RampStage stage : group.getStages()) {
-            stageCompletables.add(runStage(group.getName(), stageIndex++, stage, events, metrics, groupStartMillis,
-                    inFlightAtStop));
-        }
+            List<Completable> stageCompletables = new ArrayList<>();
+            int stageIndex = 0;
+            for (RampStage stage : group.getStages()) {
+                stageCompletables.add(runStage(group.getName(), stageIndex++, stage, events, metrics,
+                        groupStartMillis, inFlightAtStop));
+            }
 
-        Completable workersStopped = stageCompletables.isEmpty()
-                ? Completable.complete()
-                : Completable.mergeArrayDelayError(stageCompletables.toArray(new Completable[0]));
+            Completable workersStopped = stageCompletables.isEmpty()
+                    ? Completable.complete()
+                    : Completable.mergeArrayDelayError(stageCompletables.toArray(new Completable[0]));
 
-        return workersStopped
-                .onErrorResumeNext(error -> drain(group.getName(), inFlightAtStop).andThen(Completable.error(error)))
-                .andThen(Completable.defer(() -> drain(group.getName(), inFlightAtStop)));
+            return workersStopped
+                    .onErrorResumeNext(error ->
+                            drain(group.getName(), inFlightAtStop).andThen(Completable.error(error)))
+                    .andThen(Completable.defer(() -> drain(group.getName(), inFlightAtStop)));
+        });
     }
 
     private Completable drain(String groupName, Queue<Completable> inFlight) {
