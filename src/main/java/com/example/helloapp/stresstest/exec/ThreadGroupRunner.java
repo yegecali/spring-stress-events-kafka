@@ -7,6 +7,9 @@ import com.example.helloapp.stresstest.kafka.KafkaEventSender;
 import com.example.helloapp.stresstest.metrics.TestPlanMetrics;
 import com.example.helloapp.stresstest.schedule.RampStageScheduler;
 import com.example.helloapp.stresstest.schedule.WorkerWindow;
+import io.reactivex.Completable;
+import io.reactivex.Scheduler;
+import io.reactivex.schedulers.Schedulers;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -14,14 +17,11 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.List;
 import java.util.Queue;
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentLinkedQueue;
-import java.util.concurrent.ExecutionException;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ThreadFactory;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.TimeoutException;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
@@ -38,16 +38,25 @@ import java.util.concurrent.atomic.AtomicInteger;
  * concurrency offered to Kafka. The wait never extends past the worker's stop
  * offset; a send still unacknowledged at that point is left in flight and
  * drained (see {@link #run}).
+ *
+ * <p>Concurrency is expressed with RxJava2 {@link Completable}s: each worker
+ * is one {@code Completable} subscribed on a dedicated per-stage thread pool
+ * (wrapped as a {@link Scheduler} via {@link Schedulers#from}), stages and
+ * workers are combined with {@link Completable#mergeArrayDelayError}, and the
+ * per-worker backpressure wait uses {@link Completable#blockingAwait(long,
+ * TimeUnit)}. The underlying thread pools are plain {@link ExecutorService}s
+ * (platform threads, per the project's Java 11 constraint - no virtual
+ * threads) - RxJava2 schedules work on them, it doesn't replace them.
  */
 public class ThreadGroupRunner {
 
     private static final Logger log = LoggerFactory.getLogger(ThreadGroupRunner.class);
 
     /**
-     * Upper bound on how long {@link #run}'s future waits, after the last
-     * worker stops, for still-in-flight sends to be acknowledged. Slightly
-     * above Kafka's default {@code delivery.timeout.ms} (120s), by which time
-     * the producer guarantees every send's callback has fired.
+     * Upper bound on how long {@link #run}'s Completable waits, after the
+     * last worker stops, for still-in-flight sends to be acknowledged.
+     * Slightly above Kafka's default {@code delivery.timeout.ms} (120s), by
+     * which time the producer guarantees every send's callback has fired.
      */
     static final Duration DEFAULT_DRAIN_TIMEOUT = Duration.ofSeconds(130);
 
@@ -69,77 +78,72 @@ public class ThreadGroupRunner {
     }
 
     /**
-     * Starts the group's workers and returns immediately. The returned future
-     * completes once every worker of every stage in the group has stopped
-     * <em>and</em> every send they issued has had its outcome recorded (or
-     * the drain timeout has elapsed, in which case a warning is logged), so
-     * metrics read after it completes are final.
+     * Returns a {@link Completable} that, once subscribed, starts the
+     * group's workers. It completes once every worker of every stage in the
+     * group has stopped <em>and</em> every send they issued has had its
+     * outcome recorded (or the drain timeout has elapsed, in which case a
+     * warning is logged), so metrics read after it completes are final.
      */
-    public CompletableFuture<Void> run(ThreadGroup group, TestPlanMetrics metrics) {
+    public Completable run(ThreadGroup group, TestPlanMetrics metrics) {
         final long groupStartMillis = System.currentTimeMillis();
         final List<KafkaEvent> events = List.copyOf(group.getEvents());
-        final Queue<CompletableFuture<Void>> inFlightAtStop = new ConcurrentLinkedQueue<>();
+        final Queue<Completable> inFlightAtStop = new ConcurrentLinkedQueue<>();
 
-        List<CompletableFuture<Void>> stageFutures = new ArrayList<>();
+        List<Completable> stageCompletables = new ArrayList<>();
         int stageIndex = 0;
         for (RampStage stage : group.getStages()) {
-            stageFutures.add(runStage(group.getName(), stageIndex++, stage, events, metrics, groupStartMillis,
+            stageCompletables.add(runStage(group.getName(), stageIndex++, stage, events, metrics, groupStartMillis,
                     inFlightAtStop));
         }
-        CompletableFuture<Void> workersStopped = CompletableFuture.allOf(stageFutures.toArray(new CompletableFuture[0]));
 
-        CompletableFuture<Void> result = new CompletableFuture<>();
-        workersStopped.whenComplete((ignored, workerError) ->
-                drain(group.getName(), inFlightAtStop).whenComplete((ignored2, ignoredDrainError) -> {
-                    if (workerError != null) {
-                        result.completeExceptionally(workerError);
-                    } else {
-                        result.complete(null);
-                    }
-                }));
-        return result;
+        Completable workersStopped = stageCompletables.isEmpty()
+                ? Completable.complete()
+                : Completable.mergeArrayDelayError(stageCompletables.toArray(new Completable[0]));
+
+        return workersStopped
+                .onErrorResumeNext(error -> drain(group.getName(), inFlightAtStop).andThen(Completable.error(error)))
+                .andThen(Completable.defer(() -> drain(group.getName(), inFlightAtStop)));
     }
 
-    private CompletableFuture<Void> drain(String groupName, Queue<CompletableFuture<Void>> inFlight) {
+    private Completable drain(String groupName, Queue<Completable> inFlight) {
         if (inFlight.isEmpty()) {
-            return CompletableFuture.completedFuture(null);
+            return Completable.complete();
         }
         int count = inFlight.size();
-        return CompletableFuture.allOf(inFlight.toArray(new CompletableFuture[0]))
-                .orTimeout(drainTimeout.toMillis(), TimeUnit.MILLISECONDS)
-                .exceptionally(error -> {
-                    log.warn("Thread group '{}': not all of its {} in-flight send(s) were acknowledged within {};"
-                            + " proceeding anyway, so its final metrics may undercount", groupName, count,
-                            drainTimeout);
-                    return null;
-                });
+        return Completable.mergeArrayDelayError(inFlight.toArray(new Completable[0]))
+                .timeout(drainTimeout.toMillis(), TimeUnit.MILLISECONDS)
+                .doOnError(error -> log.warn("Thread group '{}': not all of its {} in-flight send(s) were "
+                        + "acknowledged within {}; proceeding anyway, so its final metrics may undercount",
+                        groupName, count, drainTimeout))
+                .onErrorComplete();
     }
 
-    private CompletableFuture<Void> runStage(String groupName, int stageIndex, RampStage stage,
-                                             List<KafkaEvent> events, TestPlanMetrics metrics,
-                                             long groupStartMillis, Queue<CompletableFuture<Void>> inFlightAtStop) {
+    private Completable runStage(String groupName, int stageIndex, RampStage stage,
+                                  List<KafkaEvent> events, TestPlanMetrics metrics,
+                                  long groupStartMillis, Queue<Completable> inFlightAtStop) {
         List<WorkerWindow> windows = RampStageScheduler.computeWorkerWindows(stage);
         if (windows.isEmpty()) {
-            return CompletableFuture.completedFuture(null);
+            return Completable.complete();
         }
 
         int poolSize = Math.min(windows.size(), maxThreadsPerThreadGroup);
         ExecutorService pool = Executors.newFixedThreadPool(poolSize,
                 namedDaemonThreads("stress-" + groupName + "-stage" + stageIndex + "-worker-"));
+        Scheduler scheduler = Schedulers.from(pool);
 
-        List<CompletableFuture<Void>> workerFutures = new ArrayList<>(windows.size());
+        List<Completable> workers = new ArrayList<>(windows.size());
         for (WorkerWindow window : windows) {
-            workerFutures.add(CompletableFuture.runAsync(
-                    () -> runWorker(window, events, metrics, groupStartMillis, inFlightAtStop), pool));
+            workers.add(Completable
+                    .fromAction(() -> runWorker(window, events, metrics, groupStartMillis, inFlightAtStop))
+                    .subscribeOn(scheduler));
         }
 
-        CompletableFuture<Void> all = CompletableFuture.allOf(workerFutures.toArray(new CompletableFuture[0]));
-        all.whenComplete((ignored, error) -> pool.shutdown());
-        return all;
+        return Completable.mergeArrayDelayError(workers.toArray(new Completable[0]))
+                .doFinally(pool::shutdown);
     }
 
     private void runWorker(WorkerWindow window, List<KafkaEvent> events, TestPlanMetrics metrics,
-                           long groupStartMillis, Queue<CompletableFuture<Void>> inFlightAtStop) {
+                           long groupStartMillis, Queue<Completable> inFlightAtStop) {
         long startAt = groupStartMillis + window.getStartDelayMillis();
         long stopAt = groupStartMillis + window.getStopDelayMillis();
 
@@ -162,7 +166,7 @@ public class ThreadGroupRunner {
                 if (System.currentTimeMillis() >= stopAt) {
                     return;
                 }
-                CompletableFuture<Void> outcome = sender.send(event, metrics.forEvent(event.getEventName()));
+                Completable outcome = sender.send(event, metrics.forEvent(event.getEventName()));
                 if (!awaitOutcome(outcome, stopAt)) {
                     inFlightAtStop.add(outcome);
                     return;
@@ -178,23 +182,19 @@ public class ThreadGroupRunner {
      * its next event; {@code false} if the worker must stop now (its stop
      * offset was reached, or it was interrupted) with the send still in flight.
      */
-    private static boolean awaitOutcome(CompletableFuture<Void> outcome, long stopAt) {
-        long remainingMillis = stopAt - System.currentTimeMillis();
+    private static boolean awaitOutcome(Completable outcome, long stopAt) {
+        long remainingMillis = Math.max(stopAt - System.currentTimeMillis(), 0);
         try {
-            if (remainingMillis > 0) {
-                outcome.get(remainingMillis, TimeUnit.MILLISECONDS);
+            return outcome.blockingAwait(remainingMillis, TimeUnit.MILLISECONDS);
+        } catch (RuntimeException e) {
+            if (e.getCause() instanceof InterruptedException) {
+                Thread.currentThread().interrupt();
             }
-        } catch (TimeoutException e) {
-            // Stop offset reached; the caller hands the send off to the drain.
-        } catch (InterruptedException e) {
-            Thread.currentThread().interrupt();
-            return outcome.isDone();
-        } catch (ExecutionException e) {
-            // KafkaEventSender's futures always complete normally; if one ever
-            // didn't, its outcome is still done, so the worker carries on.
-            return true;
+            // KafkaEventSender's Completables always complete normally; if
+            // one ever errors, there is nothing more this worker can do with
+            // it, so it stops, same as a timeout.
+            return false;
         }
-        return outcome.isDone();
     }
 
     private static ThreadFactory namedDaemonThreads(String prefix) {

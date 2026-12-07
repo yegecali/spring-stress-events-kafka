@@ -5,6 +5,7 @@ import com.example.helloapp.stresstest.exec.TestPlanExecutor;
 import com.example.helloapp.stresstest.metrics.TestPlanMetrics;
 import com.example.helloapp.stresstest.store.TestPlanRecord;
 import com.example.helloapp.stresstest.store.TestPlanStore;
+import io.reactivex.Completable;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.scheduling.annotation.Scheduled;
@@ -91,8 +92,22 @@ public class TestPlanScheduler {
 
         TestPlanMetrics metrics = new TestPlanMetrics();
         Instant startedAt = Instant.now();
-        CompletableFuture<Void> future = executor.execute(plan, metrics);
+        CompletableFuture<Void> future = toCompletableFuture(executor.execute(plan, metrics));
         runningPlans.put(id, new RunningPlan(id, metrics, future, startedAt));
+    }
+
+    /**
+     * Subscribes to {@code completable} to start it, bridging it to a
+     * {@link CompletableFuture} so the rest of this class - already built
+     * and tested around the JDK's futures - doesn't need to change. The
+     * engine's own concurrency (thread groups, ramp stages, Kafka sends) is
+     * expressed with RxJava2 {@link Completable}s; this is the one seam
+     * where it meets this scheduler's polling loop.
+     */
+    private static CompletableFuture<Void> toCompletableFuture(Completable completable) {
+        CompletableFuture<Void> future = new CompletableFuture<>();
+        completable.subscribe(() -> future.complete(null), future::completeExceptionally);
+        return future;
     }
 
     /**

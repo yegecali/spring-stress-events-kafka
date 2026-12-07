@@ -41,10 +41,10 @@ class TestPlanExecutorTest {
         ThreadGroup group = new ThreadGroup("g1", List.of(event), List.of(stage));
         TestPlanRequest plan = new TestPlanRequest().threadGroups(List.of(group));
 
-        executor.execute(plan, metrics).get(10, TimeUnit.SECONDS);
+        assertThat(executor.execute(plan, metrics).blockingAwait(10, TimeUnit.SECONDS)).isTrue();
 
-        // The executor's future only completes once every in-flight send has
-        // been drained, so metrics are final the moment it completes - no
+        // The executor's Completable only completes once every in-flight send
+        // has been drained, so metrics are final the moment it completes - no
         // waiting for late acks.
         EventMetricsSnapshot snap = metrics.forEvent("smoke").snapshot(1);
         assertThat(snap.getSent()).isGreaterThan(0);
@@ -66,7 +66,7 @@ class TestPlanExecutorTest {
                 List.of(new RampStage(1, 0, 0, 1, 0)));
         TestPlanRequest plan = new TestPlanRequest().threadGroups(List.of(groupA, groupB));
 
-        executor.execute(plan, metrics).get(10, TimeUnit.SECONDS);
+        assertThat(executor.execute(plan, metrics).blockingAwait(10, TimeUnit.SECONDS)).isTrue();
 
         EventMetricsSnapshot snap = metrics.forEvent("shared").snapshot(1);
         assertThat(snap.getSent()).isGreaterThanOrEqualTo(2);

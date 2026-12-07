@@ -2,12 +2,13 @@ package com.example.helloapp.stresstest.kafka;
 
 import com.example.helloapp.generated.model.stresstest.KafkaEvent;
 import com.example.helloapp.stresstest.metrics.EventMetricsRecorder;
+import io.reactivex.Completable;
+import io.reactivex.subjects.CompletableSubject;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.kafka.support.SendResult;
 import org.springframework.stereotype.Component;
 import org.springframework.util.concurrent.ListenableFutureCallback;
 
-import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -16,15 +17,17 @@ import java.util.concurrent.TimeUnit;
  * {@link EventMetricsRecorder}.
  *
  * <p>{@link #send(KafkaEvent, EventMetricsRecorder)} fires the send
- * asynchronously; the recorder is updated from the Kafka client's callback
- * thread once the ack or failure arrives. The returned future completes
- * <em>after</em> that outcome has been recorded, so a caller can wait on it
- * to apply backpressure (at most one outstanding send per worker) and to
- * know that the send's metrics are final.
+ * immediately (it does not wait for a subscriber), using a
+ * {@link CompletableSubject} as a "hot" promise; the recorder is updated
+ * from the Kafka client's callback thread once the ack or failure arrives,
+ * and the returned {@link Completable} completes <em>after</em> that
+ * outcome has been recorded, so a caller can await it to apply backpressure
+ * (at most one outstanding send per worker) and to know that the send's
+ * metrics are final.
  *
- * <p>This method never throws on a send failure, and the returned future
- * always completes <em>normally</em> - for successes and failures alike -
- * since failures are already accounted for via
+ * <p>This method never throws on a send failure, and the returned
+ * Completable always completes <em>normally</em> - for successes and
+ * failures alike - since failures are already accounted for via
  * {@link EventMetricsRecorder#recordFailure()}.
  */
 @Component
@@ -36,8 +39,8 @@ public class KafkaEventSender {
         this.kafkaTemplate = kafkaTemplate;
     }
 
-    public CompletableFuture<Void> send(KafkaEvent event, EventMetricsRecorder recorder) {
-        CompletableFuture<Void> outcomeRecorded = new CompletableFuture<>();
+    public Completable send(KafkaEvent event, EventMetricsRecorder recorder) {
+        CompletableSubject outcomeRecorded = CompletableSubject.create();
         long startNanos = System.nanoTime();
         try {
             kafkaTemplate.send(event.getTopic(), event.getKey(), event.getPayload())
@@ -47,7 +50,7 @@ public class KafkaEventSender {
                             try {
                                 recorder.recordFailure();
                             } finally {
-                                outcomeRecorded.complete(null);
+                                outcomeRecorded.onComplete();
                             }
                         }
 
@@ -57,7 +60,7 @@ public class KafkaEventSender {
                                 recorder.recordSuccess(
                                         TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - startNanos));
                             } finally {
-                                outcomeRecorded.complete(null);
+                                outcomeRecorded.onComplete();
                             }
                         }
                     });
@@ -67,7 +70,7 @@ public class KafkaEventSender {
             // this catch covers that path too. Either way, send() never
             // propagates the exception to the caller.
             recorder.recordFailure();
-            outcomeRecorded.complete(null);
+            outcomeRecorded.onComplete();
         }
         return outcomeRecorded;
     }
