@@ -25,3 +25,12 @@ services:
       CLUSTER_ID: MkU3OEVBNTcwNTJENDM2Qk
       KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
       KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+
+  # Local Redis instance for manual development runs, backing
+  # spring.redis.host/port in application.properties. Stores test plan
+  # configs, status, and metrics (see TestPlanStore).
+  redis:
+    image: redis:7-alpine
+    container_name: redis
+    ports:
+      - "6379:6379"
