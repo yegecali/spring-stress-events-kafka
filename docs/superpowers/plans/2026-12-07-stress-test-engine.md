@@ -323,7 +323,7 @@ class KafkaEventSenderTest {
         KafkaTemplate<String, String> template = /* built from kafka.getBootstrapServers() */;
         KafkaEventSender sender = new KafkaEventSender(template);
         EventMetricsRecorder recorder = new EventMetricsRecorder();
-        KafkaEvent event = new KafkaEvent("test", "topic-a", null, "{}");
+        KafkaEvent event = new KafkaEvent("test", "topic-a", "{}");
 
         sender.send(event, recorder);
 
@@ -336,7 +336,7 @@ class KafkaEventSenderTest {
         KafkaTemplate<String, String> brokenTemplate = /* bootstrap-servers pointing at a closed port */;
         KafkaEventSender sender = new KafkaEventSender(brokenTemplate);
         EventMetricsRecorder recorder = new EventMetricsRecorder();
-        KafkaEvent event = new KafkaEvent("test", "topic-a", null, "{}");
+        KafkaEvent event = new KafkaEvent("test", "topic-a", "{}");
 
         assertThatCode(() -> sender.send(event, recorder)).doesNotThrowAnyException();
         await().atMost(Duration.ofSeconds(10))
@@ -478,7 +478,7 @@ class TestPlanExecutorTest {
         TestPlanMetrics metrics = new TestPlanMetrics();
 
         RampStage stage = new RampStage(2, 0, 0, 1, 0); // 2 threads, instant up, 1s hold, instant down
-        KafkaEvent event = new KafkaEvent("smoke", "smoke-topic", null, "{}");
+        KafkaEvent event = new KafkaEvent("smoke", "smoke-topic", "{}");
         ThreadGroup group = new ThreadGroup("g1", List.of(event), List.of(stage));
         TestPlanRequest plan = new TestPlanRequest().threadGroups(List.of(group));
 
@@ -547,7 +547,7 @@ class TestPlanSchedulerTest {
         TestPlanScheduler scheduler = new TestPlanScheduler(store, executor);
 
         RampStage stage = new RampStage(1, 0, 0, 1, 0);
-        ThreadGroup group = new ThreadGroup("g", List.of(new KafkaEvent("e", "t", null, "{}")), List.of(stage));
+        ThreadGroup group = new ThreadGroup("g", List.of(new KafkaEvent("e", "t", "{}")), List.of(stage));
         String id = store.create(new TestPlanRequest().threadGroups(List.of(group)));
 
         scheduler.tick(); // claims + starts
