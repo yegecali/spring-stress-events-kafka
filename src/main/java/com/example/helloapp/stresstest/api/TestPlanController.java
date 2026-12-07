@@ -25,8 +25,7 @@ import java.util.Optional;
 /**
  * Hand-written REST controller exposing {@code stress-test-api.yaml}'s
  * {@code /test-plans} endpoints. Implements no generated interface and
- * only uses the generated models, matching {@code HelloController}'s
- * pattern.
+ * only uses the generated models.
  *
  * <p>This is the single place in the codebase that converts the internal
  * {@link com.example.helloapp.stresstest.metrics.EventMetricsSnapshot}

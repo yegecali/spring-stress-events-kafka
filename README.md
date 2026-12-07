@@ -1,17 +1,22 @@
 # hello-app
 
-Spring Boot (Java 11) con dos contratos OpenAPI (contract-first):
+Spring Boot (Java 11): motor de stress test de eventos sobre Kafka, al estilo
+del Ultimate Thread Group de JMeter.
 
-- `src/main/resources/openapi/hello-api.yaml` — endpoint `/hello` de ejemplo.
-- `src/main/resources/openapi/stress-test-api.yaml` — contrato de `POST /test-plans`
-  para configurar una prueba de carga de eventos sobre Kafka, al estilo del
-  Ultimate Thread Group de JMeter.
+Contract-first con `src/main/resources/openapi/stress-test-api.yaml`, que
+define `POST /test-plans` (crea un plan) y `GET /test-plans/{id}` (consulta
+estado y métricas). Del contrato solo se generan los **modelos**
+(`TestPlanRequest`, `ThreadGroup`, `RampStage`, `KafkaEvent`,
+`TestPlanAccepted`, `TestPlanStatus`, `EventMetricsSnapshot`) en
+`target/generated-sources/openapi` en cada build (`mvn generate-sources` o
+`mvn package`); el controlador (`TestPlanController`) está escrito a mano.
 
-De ambos contratos solo se generan los **modelos** (clases `HelloResponse`,
-`TestPlanRequest`, `ThreadGroup`, `RampStage`, `KafkaEvent`,
-`TestPlanAccepted`) en `target/generated-sources/openapi` en cada build
-(`mvn generate-sources` o `mvn package`). Todavía no hay controlador ni
-lógica real para `/test-plans` — es solo el contrato.
+Un `TestPlanScheduler` revisa Redis cada minuto, toma los planes pendientes
+y los ejecuta de verdad contra Kafka (`TestPlanExecutor` → `ThreadGroupRunner`
+→ `KafkaEventSender`), reportando métricas en vivo (enviados, exitosos,
+fallidos, percentiles, eventos/segundo) por tipo de evento y un resumen
+general — ver el diseño en
+`docs/superpowers/specs/2026-12-07-stress-test-engine-design.md`.
 
 ## Cómo se arma un plan de prueba
 

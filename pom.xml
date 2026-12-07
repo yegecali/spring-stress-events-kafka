@@ -15,7 +15,7 @@
     <artifactId>hello-app</artifactId>
     <version>0.0.1-SNAPSHOT</version>
     <name>hello-app</name>
-    <description>Aplicacion Spring Boot simple con un controlador Hola Mundo</description>
+    <description>Motor de stress test de eventos sobre Kafka, al estilo Ultimate Thread Group de JMeter</description>
 
     <properties>
         <java.version>11</java.version>
@@ -112,25 +112,6 @@
                 <artifactId>openapi-generator-maven-plugin</artifactId>
                 <version>7.2.0</version>
                 <executions>
-                    <execution>
-                        <id>hello-api</id>
-                        <goals>
-                            <goal>generate</goal>
-                        </goals>
-                        <configuration>
-                            <inputSpec>${project.basedir}/src/main/resources/openapi/hello-api.yaml</inputSpec>
-                            <generatorName>spring</generatorName>
-                            <generateApis>false</generateApis>
-                            <generateModels>true</generateModels>
-                            <generateSupportingFiles>false</generateSupportingFiles>
-                            <modelPackage>com.example.helloapp.generated.model</modelPackage>
-                            <configOptions>
-                                <documentationProvider>none</documentationProvider>
-                                <openApiNullable>false</openApiNullable>
-                            </configOptions>
-                        </configuration>
-                    </execution>
-
                     <execution>
                         <id>stress-test-api</id>
                         <goals>
