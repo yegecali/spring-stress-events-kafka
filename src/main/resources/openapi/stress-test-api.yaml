@@ -28,6 +28,24 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/TestPlanAccepted'
+  /test-plans/{id}:
+    get:
+      operationId: getTestPlan
+      tags: [TestPlans]
+      summary: Consulta el estado y las metricas de un plan de prueba
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Estado del plan
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TestPlanStatus' }
+        '404':
+          description: No existe un plan con ese id
 components:
   schemas:
 
@@ -177,3 +195,34 @@ components:
           type: string
           description: Estado inicial del plan de prueba.
           example: PENDING
+
+    TestPlanStatus:
+      type: object
+      required: [id, status]
+      properties:
+        id: { type: string }
+        status: { type: string, enum: [PENDING, IN_PROGRESS, COMPLETED] }
+        hostname: { type: string, nullable: true }
+        startedAt: { type: string, format: date-time, nullable: true }
+        finishedAt: { type: string, format: date-time, nullable: true }
+        metrics:
+          type: object
+          additionalProperties:
+            $ref: '#/components/schemas/EventMetricsSnapshot'
+        summary:
+          $ref: '#/components/schemas/EventMetricsSnapshot'
+
+    EventMetricsSnapshot:
+      type: object
+      required: [sent, successful, failed]
+      properties:
+        sent: { type: integer, format: int64 }
+        successful: { type: integer, format: int64 }
+        failed: { type: integer, format: int64 }
+        p50Millis: { type: integer, format: int64 }
+        p90Millis: { type: integer, format: int64 }
+        p95Millis: { type: integer, format: int64 }
+        p99Millis: { type: integer, format: int64 }
+        minMillis: { type: integer, format: int64 }
+        maxMillis: { type: integer, format: int64 }
+        eventsPerSecond: { type: number, format: double }
