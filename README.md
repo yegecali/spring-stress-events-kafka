@@ -38,6 +38,26 @@ y suma sus hilos a los de las demás filas que estén activas al mismo tiempo.
 El contrato no calcula nada por vos — si querés picos repetidos o una
 escalera, vos encadenás las filas a mano usando `initialDelaySeconds`.
 
+### `targetEventsPerSecond`: una tasa objetivo en vez de "tan rápido como se pueda"
+
+Por default, cada hilo manda eventos **sin ninguna pausa** entre uno y el
+siguiente — por eso, contra un Kafka local sin latencia real, pocos hilos
+alcanzan para generar miles de eventos por segundo. Si en cambio querés
+simular una tasa concreta (por ejemplo, para reproducir un patrón real de
+tráfico que sube de a poco: 20 → 50 → 100 → 500 eventos/segundo), agregá
+`targetEventsPerSecond` (opcional) a la `RampStage`.
+
+Cuando se especifica, cada uno de los `startThreads` hilos de esa etapa
+espera un delay fijo después de cada envío:
+
+```
+delay por hilo (ms) = startThreads * 1000 / targetEventsPerSecond
+```
+
+así que, entre todos, se acercan a esa tasa — es el mismo rol que cumple el
+*Constant Throughput Timer* de JMeter, pero por etapa en vez de global. Sin
+este campo, el comportamiento es el de siempre (sin pausas).
+
 ### `maxInstances`: cuántos pods pueden tomar el plan
 
 Si corrés varias instancias de la aplicación contra el mismo Redis, por
@@ -350,6 +370,66 @@ carga (hilos por thread group)
    0 |_/___/__________________________________\__\___
      0 20                                  300  320  340  tiempo (s)
 ```
+
+---
+
+## Ejemplo 5 — Rampa de tasa objetivo (20 → 50 → 100 → 500 eventos/segundo)
+
+En vez de ir subiendo la cantidad de hilos (como en la escalera del
+Ejemplo 3), esta rampa deja el número de hilos fijo (`startThreads: 5` en
+las cuatro etapas) y sube la **tasa objetivo**. Cada etapa dura 15s,
+arrancan una después de la otra (`initialDelaySeconds` en múltiplos de 15)
+y cortan de golpe para que la próxima empiece limpia.
+
+Con 5 hilos fijos, así se traduce cada tasa objetivo al delay que cada
+hilo espera entre envíos:
+
+| `targetEventsPerSecond` | delay por hilo (`5 * 1000 / tasa`) | eventos/seg por hilo |
+|---:|---:|---:|
+| 20  | 250 ms | 4   |
+| 50  | 100 ms | 10  |
+| 100 | 50 ms  | 20  |
+| 500 | 10 ms  | 100 |
+
+```json
+{
+  "name": "Rampa de tasa - 20 a 500 eps",
+  "threadGroups": [
+    {
+      "name": "Trafico creciente",
+      "events": [
+        { "eventName": "orden-creada", "topic": "orders.events", "payload": "{\"type\":\"ORDEN_CREADA\"}" }
+      ],
+      "stages": [
+        { "startThreads": 5, "initialDelaySeconds": 0,  "startupTimeSeconds": 0, "holdTimeSeconds": 15, "shutdownTimeSeconds": 0, "targetEventsPerSecond": 20 },
+        { "startThreads": 5, "initialDelaySeconds": 15, "startupTimeSeconds": 0, "holdTimeSeconds": 15, "shutdownTimeSeconds": 0, "targetEventsPerSecond": 50 },
+        { "startThreads": 5, "initialDelaySeconds": 30, "startupTimeSeconds": 0, "holdTimeSeconds": 15, "shutdownTimeSeconds": 0, "targetEventsPerSecond": 100 },
+        { "startThreads": 5, "initialDelaySeconds": 45, "startupTimeSeconds": 0, "holdTimeSeconds": 15, "shutdownTimeSeconds": 0, "targetEventsPerSecond": 500 }
+      ]
+    }
+  ]
+}
+```
+
+```
+tasa (eventos/seg)
+ 500 |                                        ____
+     |                                       |
+ 100 |                          ____         |
+     |                         |             |
+  50 |            ____         |             |
+     |           |             |             |
+  20 |____       |             |             |
+     |    |      |             |             |
+   0 |____|______|_____________|_____________|___
+     0   15     15-30         30-45         45-60   tiempo (s)
+```
+
+Cada etapa usa hilos **nuevos** (no son los mismos 5 hilos "acelerando" en
+vivo) — como no se solapan (cada una corta justo cuando arranca la
+siguiente), el efecto es el mismo que una única rampa de tasa creciente.
+Si quisieras una quinta tasa más, agregás otra fila con
+`initialDelaySeconds: 60` y así.
 
 ---
 

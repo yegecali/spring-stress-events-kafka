@@ -73,6 +73,23 @@ class ThreadGroupRunnerTest {
     }
 
     @Test
+    void targetEventsPerSecondPacesWorkersInsteadOfSendingAsFastAsPossible() {
+        SlowAckSender sender = new SlowAckSender(ackScheduler, 0); // instant acks: pacing alone governs the rate
+        TestPlanMetrics metrics = new TestPlanMetrics();
+        // 2 workers, 2s hold, targeting 10 events/sec in total -> each worker
+        // paces itself to 1 send every (2 * 1000 / 10) = 200ms, so ~10/worker
+        // over 2s, ~20 total - far below what instant acks would otherwise
+        // allow (the unpaced tests above see dozens per second per worker).
+        RampStage stage = new RampStage(2, 0, 0, 2, 0).targetEventsPerSecond(10.0);
+        ThreadGroup group = new ThreadGroup("g", List.of(new KafkaEvent("e", "t", "{}")), List.of(stage));
+
+        assertThat(new ThreadGroupRunner(sender, 200).run(group, metrics).blockingAwait(10, TimeUnit.SECONDS))
+                .isTrue();
+
+        assertThat(sender.issued.get()).isBetween(15, 25);
+    }
+
+    @Test
     void drainGivesUpAfterItsTimeoutWhenAnAckNeverArrives() {
         SlowAckSender sender = new SlowAckSender(ackScheduler, -1); // never acks
         ThreadGroup group = new ThreadGroup("g",

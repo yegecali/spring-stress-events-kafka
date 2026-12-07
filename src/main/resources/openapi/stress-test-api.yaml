@@ -159,6 +159,23 @@ components:
           minimum: 0
           description: Tiempo de rampa de bajada, en segundos, para detener los hilos de esta etapa.
           example: 10
+        targetEventsPerSecond:
+          type: number
+          format: double
+          minimum: 0
+          exclusiveMinimum: true
+          nullable: true
+          description: >
+            Tasa objetivo (eventos por segundo) que deben alcanzar, en
+            conjunto, los startThreads hilos de esta etapa. Si se omite, los
+            hilos mandan tan rapido como pueden (sin pausas), como hasta
+            ahora. Si se especifica, cada hilo espera un delay calculado
+            (startThreads * 1000 / targetEventsPerSecond, en milisegundos)
+            entre el final de un envio y el inicio del siguiente, para que
+            la suma de los startThreads hilos de la etapa se acerque a esa
+            tasa - es el equivalente al Constant Throughput Timer de JMeter,
+            pero por etapa en vez de global.
+          example: 50
 
     KafkaEvent:
       type: object

@@ -40,6 +40,14 @@ import java.util.concurrent.atomic.AtomicInteger;
  * offset; a send still unacknowledged at that point is left in flight and
  * drained (see {@link #run}).
  *
+ * <p>If a stage sets {@link RampStage#getTargetEventsPerSecond()}, each of
+ * its workers additionally sleeps a fixed delay
+ * ({@code startThreads * 1000 / targetEventsPerSecond} ms) after each send
+ * completes, so the stage's {@code startThreads} workers together approach
+ * that target rate instead of sending as fast as possible (the default when
+ * the field is absent) - the same role JMeter's Constant Throughput Timer
+ * plays, scoped to one stage instead of a whole test plan.
+ *
  * <p>Concurrency is expressed with RxJava2 {@link Completable}s: each worker
  * is one {@code Completable} subscribed on a dedicated per-stage thread pool
  * (wrapped as a {@link Scheduler} via {@link Schedulers#from}), stages and
@@ -146,11 +154,13 @@ public class ThreadGroupRunner {
         ExecutorService pool = Executors.newFixedThreadPool(poolSize,
                 namedDaemonThreads("stress-" + groupName + "-stage" + stageIndex + "-worker-"));
         Scheduler scheduler = Schedulers.from(pool);
+        Long paceDelayMillis = computePaceDelayMillis(stage);
 
         List<Completable> workers = new ArrayList<>(windows.size());
         for (WorkerWindow window : windows) {
             workers.add(Completable
-                    .fromAction(() -> runWorker(window, events, metrics, groupStartMillis, inFlightAtStop))
+                    .fromAction(() -> runWorker(window, events, metrics, groupStartMillis, inFlightAtStop,
+                            paceDelayMillis))
                     .subscribeOn(scheduler));
         }
 
@@ -159,7 +169,7 @@ public class ThreadGroupRunner {
     }
 
     private void runWorker(WorkerWindow window, List<KafkaEvent> events, TestPlanMetrics metrics,
-                           long groupStartMillis, Queue<Completable> inFlightAtStop) {
+                           long groupStartMillis, Queue<Completable> inFlightAtStop, Long paceDelayMillis) {
         long startAt = groupStartMillis + window.getStartDelayMillis();
         long stopAt = groupStartMillis + window.getStopDelayMillis();
 
@@ -187,8 +197,46 @@ public class ThreadGroupRunner {
                     inFlightAtStop.add(outcome);
                     return;
                 }
+                if (paceDelayMillis != null && !pace(paceDelayMillis, stopAt)) {
+                    return;
+                }
             }
         }
+    }
+
+    /**
+     * Sleeps up to {@code delayMillis} to pace this worker toward its
+     * stage's target rate, but never past {@code stopAt}.
+     *
+     * @return {@code true} if the worker should send its next event;
+     * {@code false} if its stop offset has been reached (or it was
+     * interrupted) and it must stop now instead.
+     */
+    private static boolean pace(long delayMillis, long stopAt) {
+        long remainingMillis = Math.min(delayMillis, Math.max(stopAt - System.currentTimeMillis(), 0));
+        if (remainingMillis > 0) {
+            try {
+                Thread.sleep(remainingMillis);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+                return false;
+            }
+        }
+        return System.currentTimeMillis() < stopAt;
+    }
+
+    /**
+     * @return the delay, in milliseconds, a worker of this stage should
+     * sleep after each send so that its {@code startThreads} workers
+     * together approach {@code targetEventsPerSecond}; {@code null} if the
+     * stage has no target rate (send as fast as possible, the default).
+     */
+    private static Long computePaceDelayMillis(RampStage stage) {
+        Double target = stage.getTargetEventsPerSecond();
+        if (target == null || target <= 0) {
+            return null;
+        }
+        return Math.round(stage.getStartThreads() * 1000.0 / target);
     }
 
     /**
