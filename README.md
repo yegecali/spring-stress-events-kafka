@@ -43,14 +43,21 @@ escalera, vos encadenás las filas a mano usando `initialDelaySeconds`.
 Si corrés varias instancias de la aplicación contra el mismo Redis, por
 default **todas** las que vean un plan pendiente lo ejecutan por completo
 (se replica la carga, no se reparte). `maxInstances` (opcional) pone un
-techo: solo las primeras `maxInstances` instancias en tomarlo lo ejecutan,
-el resto lo ignora. No reparte los `startThreads` entre ellas — cada
-instancia que entra dentro del cupo corre el plan completo igual que
-siempre, solo que como máximo `maxInstances` instancias lo hacen a la vez.
+techo: como máximo esa cantidad de instancias lo ejecutan en total, el
+resto lo ignora. No reparte los `startThreads` entre ellas — cada instancia
+que entra dentro del cupo corre el plan completo igual que siempre.
 
-Se implementa con un contador atómico en Redis (`INCR`), así que el cupo
-se respeta aunque varias instancias lo vean pendiente exactamente al mismo
-tiempo — no depende de quién "gane la carrera" para quitarlo de la cola.
+El plan sigue visible como "pendiente" hasta que se llena el cupo, así que
+una instancia que todavía no hizo su primer chequeo (poll cada 1 minuto)
+puede sumarse en un chequeo propio posterior — no hace falta que todas
+pasen exactamente al mismo tiempo para que se complete el cupo. El conteo
+es acumulado durante toda la vida del plan, no "instancias corriendo en
+simultáneo": si tenés menos instancias vivas que `maxInstances`, el plan
+no necesariamente llega a correr en tantas como pediste.
+
+Se implementa con un contador atómico en Redis (`INCR`) por plan, así que
+el cupo se respeta sin importar cuántas instancias lo vean pendiente al
+mismo tiempo ni en qué orden lo consulten.
 
 ---
 

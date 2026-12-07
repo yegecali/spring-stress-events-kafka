@@ -89,32 +89,56 @@ public class TestPlanStore {
     }
 
     /**
-     * Marks {@code id} as claimed by {@code hostname}: moves its status to
-     * {@code IN_PROGRESS}, records the hostname and start time, and removes
-     * it from the pending set.
+     * Marks {@code id} as claimed by {@code hostname} (moves its status to
+     * {@code IN_PROGRESS}, records the hostname and start time) and removes
+     * it from the pending set, so no instance - including the caller itself,
+     * on a later tick - considers it again.
      */
     public void claim(String id, String hostname) {
+        markClaimed(id, hostname);
+        removeFromPending(id);
+    }
+
+    /**
+     * Marks {@code id} as claimed by {@code hostname}, without touching the
+     * pending set. Used for the {@code maxInstances}-capped path, where
+     * removal from the pending set must wait until the cap is actually
+     * reached (see {@link #incrementClaimCount}) so that instances other
+     * than the first one still get a chance on a later tick.
+     */
+    public void markClaimed(String id, String hostname) {
         Map<String, String> updates = new HashMap<>();
         updates.put(STATUS_FIELD, STATUS_IN_PROGRESS);
         updates.put(HOSTNAME_FIELD, hostname);
         updates.put(STARTED_AT_FIELD, Instant.now().toString());
         redisTemplate.opsForHash().putAll(statusKey(id), updates);
+    }
 
+    /**
+     * Removes {@code id} from the pending set. Safe to call even if it is
+     * already gone (e.g. a plan that was never pending, or one already
+     * removed by an earlier call).
+     */
+    public void removeFromPending(String id) {
         redisTemplate.opsForSet().remove(PENDING_SET_KEY, id);
     }
 
     /**
-     * Atomically claims one of {@code id}'s up-to-{@code maxInstances} slots:
-     * increments a per-plan counter via Redis {@code INCR} (atomic even
-     * across concurrent callers on different processes) and returns whether
-     * the resulting count is still within the cap. The first
-     * {@code maxInstances} callers get {@code true}; every caller after that
-     * gets {@code false} and must not execute the plan. Each plan id has its
-     * own independent counter.
+     * Atomically increments {@code id}'s claim counter via Redis
+     * {@code INCR} (atomic even across concurrent callers on different
+     * processes) and returns the resulting count. The caller compares this
+     * against its {@code maxInstances}: the 1st through
+     * {@code maxInstances}-th callers (count {@code <= maxInstances}) may
+     * run the plan; every caller after that (count {@code > maxInstances})
+     * must not. Each plan id has its own independent counter, which never
+     * decrements - a given caller must call this at most once per plan (see
+     * {@code TestPlanScheduler}'s own per-instance bookkeeping), since the
+     * plan may still be in the pending set - and so still visible on a
+     * later tick - until the cap is reached.
      */
-    public boolean tryClaimSlot(String id, int maxInstances) {
+    public long incrementClaimCount(String id) {
         Long count = redisTemplate.opsForValue().increment(claimCountKey(id));
-        return count != null && count <= maxInstances;
+        return count == null ? 1L : count;
     }
 
     /**

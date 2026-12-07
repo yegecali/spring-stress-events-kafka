@@ -149,7 +149,7 @@ class TestPlanSchedulerTest {
                 List.of(new RampStage(1, 0, 0, 1, 0)));
         String id = store.create(new TestPlanRequest().name("t").threadGroups(List.of(group)).maxInstances(1));
         // Simulate another instance already having taken the plan's one slot.
-        assertThat(store.tryClaimSlot(id, 1)).isTrue();
+        assertThat(store.incrementClaimCount(id)).isEqualTo(1L);
 
         scheduler.tick();
 
@@ -158,6 +158,56 @@ class TestPlanSchedulerTest {
         TestPlanRecord record = store.find(id).get();
         assertThat(record.getStatus()).isEqualTo("PENDING");
         assertThat(record.getHostname()).isNull();
+    }
+
+    @Test
+    void anInstanceDoesNotReattemptAPlanItAlreadySkippedOnALaterTick() {
+        TestPlanStore store = buildStore();
+        TestPlanScheduler scheduler = new TestPlanScheduler(store, new TestPlanExecutor(buildSender()));
+
+        ThreadGroup group = new ThreadGroup("g", List.of(new KafkaEvent("e", "t", "{}")),
+                List.of(new RampStage(1, 0, 0, 1, 0)));
+        String id = store.create(new TestPlanRequest().name("t").threadGroups(List.of(group)).maxInstances(1));
+        assertThat(store.incrementClaimCount(id)).isEqualTo(1L); // simulate another instance's slot
+
+        scheduler.tick(); // this scheduler's 1st attempt: count becomes 2, over the cap, skipped
+        scheduler.tick(); // this scheduler's 2nd attempt on the SAME still-pending plan
+
+        // Without remembering it already decided to skip this plan, the 2nd
+        // tick would increment the shared counter again (to 3), which is
+        // merely cosmetic here, but on a plan this scheduler had instead
+        // WON a slot for, the same missing memory would let it launch a
+        // second, concurrent execution of a plan it is already running.
+        // 1 (simulated other instance) + 1 (this scheduler's one real attempt,
+        // on tick #1 only) + this probe = the 3rd real increment -> returns 3,
+        // not 4, proving tick #2 made no further increment.
+        assertThat(store.incrementClaimCount(id)).isEqualTo(3L);
+    }
+
+    @Test
+    void twoSeparateInstancesEachGetASlotOnTheirOwnSequentialTick() throws Exception {
+        // The core fix: maxInstances=2 must let a SECOND, separate instance
+        // claim a slot on ITS OWN later tick, not only when both instances
+        // happen to tick in the exact same race window. claim() must not
+        // remove the plan from the pending set until the cap is reached.
+        TestPlanStore store = buildStore();
+        TestPlanScheduler instanceA = new TestPlanScheduler(store, new TestPlanExecutor(buildSender()));
+        TestPlanScheduler instanceB = new TestPlanScheduler(store, new TestPlanExecutor(buildSender()));
+
+        ThreadGroup group = new ThreadGroup("g", List.of(new KafkaEvent("e", "t", "{}")),
+                List.of(new RampStage(1, 0, 0, 1, 0)));
+        String id = store.create(new TestPlanRequest().name("t").threadGroups(List.of(group)).maxInstances(2));
+
+        instanceA.tick(); // 1st slot
+        assertThat(store.findPendingIds()).contains(id); // still visible: cap (2) not yet reached
+        instanceB.tick(); // 2nd (last) slot, on a separate instance's separate tick
+        assertThat(store.findPendingIds()).doesNotContain(id); // cap reached, now removed
+
+        await().atMost(Duration.ofSeconds(10)).untilAsserted(() -> {
+            instanceA.tick();
+            instanceB.tick();
+            assertThat(store.find(id).get().getStatus()).isEqualTo("COMPLETED");
+        });
     }
 
     private static TestPlanStore buildStore() {

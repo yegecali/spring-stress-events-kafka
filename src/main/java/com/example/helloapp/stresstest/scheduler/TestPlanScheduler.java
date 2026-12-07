@@ -20,6 +20,7 @@ import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ConcurrentHashMap.KeySetView;
 
 /**
  * Polls {@link TestPlanStore} for pending test plans, claims and starts
@@ -44,6 +45,19 @@ public class TestPlanScheduler {
     private final TestPlanExecutor executor;
     private final ConcurrentHashMap<String, RunningPlan> runningPlans = new ConcurrentHashMap<>();
 
+    /**
+     * Ids this instance has already decided on - either started running
+     * (and is tracked in {@link #runningPlans}) or skipped because its
+     * {@code maxInstances} cap was already full. A capped plan can stay in
+     * the pending set across many ticks (removal is deferred until the cap
+     * is reached, see {@link #claimAndStart}), so without this, the same
+     * instance would re-evaluate it - and re-increment its shared claim
+     * counter - on every tick, eventually both double-counting itself as
+     * multiple distinct claimants and launching a second, concurrent
+     * execution of a plan it is already running.
+     */
+    private final KeySetView<String, Boolean> decidedIds = ConcurrentHashMap.newKeySet();
+
     public TestPlanScheduler(TestPlanStore store, TestPlanExecutor executor) {
         this.store = store;
         this.executor = executor;
@@ -67,10 +81,20 @@ public class TestPlanScheduler {
     private void claimAndStartPendingPlans() {
         Set<String> pendingIds = store.findPendingIds();
         for (String id : pendingIds) {
+            if (decidedIds.contains(id)) {
+                // Already decided on a previous tick (either already
+                // running it, or already skipped it for being over its
+                // maxInstances cap) - a capped plan can stay in the pending
+                // set for several ticks (see claimAndStart), so without
+                // this check this instance would keep re-evaluating, and
+                // re-incrementing, the same plan every tick.
+                continue;
+            }
             try {
                 claimAndStart(id);
             } catch (RuntimeException e) {
                 log.error("Test plan {} could not be started; marking it COMPLETED without running it", id, e);
+                decidedIds.add(id);
                 abandon(id);
             }
         }
@@ -84,23 +108,35 @@ public class TestPlanScheduler {
         if (plan == null || plan.getThreadGroups() == null) {
             log.error("Test plan {} has no usable config ({}); marking it COMPLETED without running it", id,
                     record.isEmpty() ? "no status record" : "config missing or incomplete");
+            decidedIds.add(id);
             abandon(id);
             return;
         }
 
         Integer maxInstances = plan.getMaxInstances();
-        if (maxInstances != null && !store.tryClaimSlot(id, maxInstances)) {
-            // Another instance (or several) already took every one of this
-            // plan's maxInstances slots; this one must not run it. The id
-            // stays in the pending set for now, but whichever instance DID
-            // get a slot calls store.claim(...) below and removes it, so it
-            // will not be reconsidered on a later tick either.
-            log.info("Test plan {} is already running on its maxInstances={} limit; not starting it here", id,
-                    maxInstances);
-            return;
+        if (maxInstances != null) {
+            long count = store.incrementClaimCount(id);
+            decidedIds.add(id); // one attempt per instance per plan, win or lose
+            if (count > maxInstances) {
+                // Every one of this plan's maxInstances slots is already
+                // taken; this instance must not run it. The id stays in the
+                // pending set (removal is deferred to whichever caller
+                // reaches the cap below) so instances that haven't ticked
+                // yet still get a chance at a slot.
+                log.info("Test plan {} is already running on its maxInstances={} limit; not starting it here", id,
+                        maxInstances);
+                return;
+            }
+            store.markClaimed(id, hostname());
+            if (count >= maxInstances) {
+                // This was the last slot: no instance needs to see it as
+                // pending anymore.
+                store.removeFromPending(id);
+            }
+        } else {
+            decidedIds.add(id);
+            store.claim(id, hostname());
         }
-
-        store.claim(id, hostname());
 
         TestPlanMetrics metrics = new TestPlanMetrics();
         Instant startedAt = Instant.now();
@@ -162,7 +198,14 @@ public class TestPlanScheduler {
 
         if (finished) {
             store.complete(id, asOf);
+            // Safety net for a maxInstances-capped plan that never actually
+            // filled its cap (e.g. fewer live instances than maxInstances):
+            // nobody's claim ever reached the count that triggers removal,
+            // so without this it would sit in the pending set forever even
+            // after completing. A no-op if it's already gone.
+            store.removeFromPending(id);
             runningPlans.remove(id);
+            decidedIds.remove(id);
         }
     }
 

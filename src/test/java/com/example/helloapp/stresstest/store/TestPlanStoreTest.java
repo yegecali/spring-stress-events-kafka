@@ -17,8 +17,8 @@ import java.util.concurrent.Callable;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
-import java.util.concurrent.atomic.AtomicInteger;
 import java.util.stream.IntStream;
+import java.util.stream.LongStream;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -69,54 +69,79 @@ class TestPlanStoreTest {
     }
 
     @Test
-    void tryClaimSlotAllowsOnlyTheFirstMaxInstancesCallers() {
+    void incrementClaimCountCountsUpOneByOne() {
         TestPlanStore store = buildStore();
         String id = store.create(new TestPlanRequest().threadGroups(List.of(minimalThreadGroup())));
 
-        assertThat(store.tryClaimSlot(id, 2)).isTrue();  // 1st caller
-        assertThat(store.tryClaimSlot(id, 2)).isTrue();  // 2nd caller
-        assertThat(store.tryClaimSlot(id, 2)).isFalse(); // 3rd caller: over the cap
-        assertThat(store.tryClaimSlot(id, 2)).isFalse(); // 4th caller: still over
+        assertThat(store.incrementClaimCount(id)).isEqualTo(1L);
+        assertThat(store.incrementClaimCount(id)).isEqualTo(2L);
+        assertThat(store.incrementClaimCount(id)).isEqualTo(3L);
     }
 
     @Test
-    void tryClaimSlotCountsAreIndependentPerPlan() {
+    void incrementClaimCountsAreIndependentPerPlan() {
         TestPlanStore store = buildStore();
         String idA = store.create(new TestPlanRequest().threadGroups(List.of(minimalThreadGroup())));
         String idB = store.create(new TestPlanRequest().threadGroups(List.of(minimalThreadGroup())));
 
-        assertThat(store.tryClaimSlot(idA, 1)).isTrue();
-        assertThat(store.tryClaimSlot(idA, 1)).isFalse();
+        assertThat(store.incrementClaimCount(idA)).isEqualTo(1L);
+        assertThat(store.incrementClaimCount(idA)).isEqualTo(2L);
         // idB's own counter starts fresh, unaffected by idA's.
-        assertThat(store.tryClaimSlot(idB, 1)).isTrue();
+        assertThat(store.incrementClaimCount(idB)).isEqualTo(1L);
     }
 
     @Test
-    void tryClaimSlotIsSafeUnderRealConcurrentCallers() throws Exception {
+    void incrementClaimCountIsAtomicUnderConcurrentCallersInThisProcess() throws Exception {
+        // This proves no two callers ever observe/return the same count (the
+        // values 1..callers each appear exactly once) when racing within
+        // this one JVM. It does NOT by itself prove cross-process safety -
+        // that guarantee comes from Redis's INCR being a single atomic
+        // command on the server, executed one at a time for any number of
+        // clients, local or remote, which is what every caller of
+        // incrementClaimCount actually relies on.
         TestPlanStore store = buildStore();
         String id = store.create(new TestPlanRequest().threadGroups(List.of(minimalThreadGroup())));
-        int maxInstances = 3;
         int callers = 10;
 
         ExecutorService pool = Executors.newFixedThreadPool(callers);
         try {
-            List<Callable<Boolean>> tasks = IntStream.range(0, callers)
-                    .<Callable<Boolean>>mapToObj(i -> () -> store.tryClaimSlot(id, maxInstances))
+            List<Callable<Long>> tasks = IntStream.range(0, callers)
+                    .<Callable<Long>>mapToObj(i -> () -> store.incrementClaimCount(id))
                     .collect(java.util.stream.Collectors.toList());
-            List<Future<Boolean>> futures = pool.invokeAll(tasks);
+            List<Future<Long>> futures = pool.invokeAll(tasks);
 
-            AtomicInteger grantedCount = new AtomicInteger();
-            for (Future<Boolean> future : futures) {
-                if (future.get()) {
-                    grantedCount.incrementAndGet();
-                }
+            List<Long> counts = new java.util.ArrayList<>();
+            for (Future<Long> future : futures) {
+                counts.add(future.get());
             }
-            // Exactly maxInstances callers get a slot, no matter how their
-            // calls interleave - the cap is enforced by Redis's atomic INCR,
-            // not by any ordering this test controls.
-            assertThat(grantedCount.get()).isEqualTo(maxInstances);
+            assertThat(counts).containsExactlyInAnyOrderElementsOf(
+                    LongStream.rangeClosed(1, callers).boxed().collect(java.util.stream.Collectors.toList()));
         } finally {
             pool.shutdownNow();
         }
+    }
+
+    @Test
+    void markClaimedSetsStatusWithoutTouchingThePendingSet() {
+        TestPlanStore store = buildStore();
+        String id = store.create(new TestPlanRequest().threadGroups(List.of(minimalThreadGroup())));
+
+        store.markClaimed(id, "pod-1");
+
+        assertThat(store.find(id).get().getStatus()).isEqualTo("IN_PROGRESS");
+        assertThat(store.find(id).get().getHostname()).isEqualTo("pod-1");
+        assertThat(store.findPendingIds()).contains(id); // still pending - unlike claim()
+    }
+
+    @Test
+    void removeFromPendingIsIdempotent() {
+        TestPlanStore store = buildStore();
+        String id = store.create(new TestPlanRequest().threadGroups(List.of(minimalThreadGroup())));
+
+        store.removeFromPending(id);
+        assertThat(store.findPendingIds()).doesNotContain(id);
+
+        store.removeFromPending(id); // calling it again must not throw
+        assertThat(store.findPendingIds()).doesNotContain(id);
     }
 }
